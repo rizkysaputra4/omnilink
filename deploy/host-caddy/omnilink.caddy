@@ -1,0 +1,12 @@
+# /etc/caddy/sites/omnilink.caddy on the shared BeatRadar VPS (host Caddy, no Docker). Owned by the pctunnel repo,
+# deployed only by deploy/deploy-caddy.sh. The VPS Caddyfile (beatradar repo) imports it.
+# Relay: /opt/omnilink, omnilink-relay.service on 127.0.0.1:9090: WebSocket tunnel (/v1/tunnel), pairing links
+# (/pair) and push (/v1/notify).
+relay.findbeatradar.com {
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		-Server
+	}
+	reverse_proxy 127.0.0.1:9090
+}

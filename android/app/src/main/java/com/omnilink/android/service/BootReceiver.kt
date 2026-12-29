@@ -1,0 +1,20 @@
+package com.omnilink.android.service
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.util.Log
+
+class BootReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == Intent.ACTION_BOOT_COMPLETED || intent.action == "android.intent.action.QUICKBOOT_POWERON") {
+            Log.i("OmniLinkBootReceiver", "Boot completed received. Checking saved pairing...")
+            val prefs = context.getSharedPreferences("omnilink_prefs", Context.MODE_PRIVATE)
+            val saved = prefs.getString("saved_pairing", null)
+            if (!saved.isNullOrBlank()) {
+                Log.i("OmniLinkBootReceiver", "Starting NotificationService on boot...")
+                NotificationService.start(context)
+            }
+        }
+    }
+}
