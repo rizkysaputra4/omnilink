@@ -10,6 +10,7 @@ $RECYCLE.BIN/
 
 # Android
 .gradle/
+.kotlin/
 build/
 *.apk
 *.aab

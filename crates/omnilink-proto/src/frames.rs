@@ -44,6 +44,9 @@ pub enum FrameType {
     Disconnect = 0x08,
     SpawnTerminal = 0x09,
     CloseTerminal = 0x0A,
+    ClearInput = 0x0B,
+    StatsSubscribe = 0x0C,
+    SystemStats = 0x0D,
 }
 
 impl TryFrom<u8> for FrameType {
@@ -61,6 +64,9 @@ impl TryFrom<u8> for FrameType {
             0x08 => Ok(FrameType::Disconnect),
             0x09 => Ok(FrameType::SpawnTerminal),
             0x0A => Ok(FrameType::CloseTerminal),
+            0x0B => Ok(FrameType::ClearInput),
+            0x0C => Ok(FrameType::StatsSubscribe),
+            0x0D => Ok(FrameType::SystemStats),
             other => bail!("Unknown frame type: 0x{:02X}", other),
         }
     }
@@ -97,6 +103,14 @@ pub enum Frame {
     CloseTerminal {
         term_id: u32,
     },
+    /// Phone -> PC: empty the line being edited, whatever program is reading it.
+    ClearInput {
+        term_id: u32,
+    },
+    /// Phone -> PC: start or stop receiving `SystemStats`.
+    StatsSubscribe(bool),
+    /// PC -> phone: CPU/memory/GPU usage as JSON.
+    SystemStats(String),
     Ping(u64),
     Pong(u64),
     Disconnect(String),
@@ -112,6 +126,9 @@ impl Frame {
             Frame::Resize { .. } => FrameType::Resize,
             Frame::SpawnTerminal { .. } => FrameType::SpawnTerminal,
             Frame::CloseTerminal { .. } => FrameType::CloseTerminal,
+            Frame::ClearInput { .. } => FrameType::ClearInput,
+            Frame::StatsSubscribe(_) => FrameType::StatsSubscribe,
+            Frame::SystemStats(_) => FrameType::SystemStats,
             Frame::Ping(_) => FrameType::Ping,
             Frame::Pong(_) => FrameType::Pong,
             Frame::Disconnect(_) => FrameType::Disconnect,
@@ -157,8 +174,14 @@ impl Frame {
                 payload.put_u16(s_bytes.len() as u16);
                 payload.put_slice(s_bytes);
             }
-            Frame::CloseTerminal { term_id } => {
+            Frame::CloseTerminal { term_id } | Frame::ClearInput { term_id } => {
                 payload.put_u32(*term_id);
+            }
+            Frame::StatsSubscribe(on) => {
+                payload.put_u8(u8::from(*on));
+            }
+            Frame::SystemStats(json) => {
+                payload.put_slice(json.as_bytes());
             }
             Frame::Ping(ts) => {
                 payload.put_u64(*ts);
@@ -270,6 +293,21 @@ impl Frame {
                 }
                 let term_id = payload.get_u32();
                 Ok(Frame::CloseTerminal { term_id })
+            }
+            FrameType::ClearInput => {
+                if payload.len() < 4 {
+                    bail!("ClearInput payload too short");
+                }
+                Ok(Frame::ClearInput { term_id: payload.get_u32() })
+            }
+            FrameType::StatsSubscribe => {
+                if payload.is_empty() {
+                    bail!("StatsSubscribe payload too short");
+                }
+                Ok(Frame::StatsSubscribe(payload[0] != 0))
+            }
+            FrameType::SystemStats => {
+                Ok(Frame::SystemStats(String::from_utf8_lossy(payload).to_string()))
             }
             FrameType::Ping => {
                 if payload.len() < 8 {

@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use omnilink_core::{spawn_terminal_with_command, SharedBroadcaster, SharedTerminalRegistry};
+use omnilink_core::{mirror::full_text, spawn_terminal_with_command, SharedBroadcaster, SharedTerminalRegistry};
 use omnilink_proto::Frame;
 use tokio::sync::mpsc;
 
@@ -65,8 +65,54 @@ fn startup_command_runs_in_new_shell() {
     .expect("spawn cmd");
 
     assert!(wait_until(Duration::from_secs(10), || {
-        String::from_utf8_lossy(&term.history.lock().unwrap()).contains("OMNILINK_Windows_NT")
+        full_text(term.parser.lock().unwrap().screen()).contains("OMNILINK_Windows_NT")
     }));
     drop(term);
+    terminals.lock().unwrap().clear();
+}
+
+/// ConPTY repaints its own screen after a resize; nothing already in scrollback may be lost.
+#[test]
+fn resizing_a_live_terminal_keeps_history() {
+    let terminals: SharedTerminalRegistry = Arc::new(Mutex::new(HashMap::new()));
+    let broadcaster: SharedBroadcaster = Arc::new(Mutex::new(None));
+    let killswitch = Arc::new(AtomicBool::new(false));
+    let term = spawn_terminal_with_command(
+        2,
+        "cmd.exe".into(),
+        Some("for /L %i in (1,1,60) do @echo row %i ______________________________________________________________________end"),
+        &terminals,
+        &broadcaster,
+        &killswitch,
+    )
+    .expect("spawn cmd");
+    let text = || full_text(term.parser.lock().unwrap().screen());
+    assert!(wait_until(Duration::from_secs(10), || text().contains("row 60 ")));
+
+    for (cols, rows) in [(55, 45), (120, 20), (55, 45), (100, 60)] {
+        term.resize(cols, rows).unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+        let text = text();
+        for i in 1..=60 {
+            let hits = text.lines().filter(|l| l.starts_with(&format!("row {i} "))).count();
+            assert_eq!(hits, 1, "row {i} appears {hits} times at {cols}x{rows}:\n{text}");
+        }
+    }
+    terminals.lock().unwrap().clear();
+}
+
+#[test]
+fn clear_input_empties_a_shell_line() {
+    let terminals: SharedTerminalRegistry = Arc::new(Mutex::new(HashMap::new()));
+    let broadcaster: SharedBroadcaster = Arc::new(Mutex::new(None));
+    let killswitch = Arc::new(AtomicBool::new(false));
+    let term = spawn_terminal_with_command(3, "cmd.exe".into(), None, &terminals, &broadcaster, &killswitch)
+        .expect("spawn cmd");
+    let text = || full_text(term.parser.lock().unwrap().screen());
+    assert!(wait_until(Duration::from_secs(10), || text().ends_with('>')));
+    term.write_input(b"leftover").unwrap();
+    assert!(wait_until(Duration::from_secs(5), || text().ends_with(">leftover")));
+    term.clear_input().unwrap();
+    assert!(wait_until(Duration::from_secs(5), || text().ends_with('>')), "{}", text());
     terminals.lock().unwrap().clear();
 }

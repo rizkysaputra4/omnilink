@@ -14,6 +14,8 @@
 - **Direct SSH Mode**: Seamless 1-tap switcher to connect directly to local LAN/WiFi/VPN OpenSSH servers without going through the relay.
 - **Hardware Killswitch**: Stop button in the app kills every terminal's whole process tree (each shell runs in a kill-on-close Windows Job Object) and closes sockets.
 - **Native Windows ConPTY**: Directly utilizes Windows Pseudo Console API (`CreatePseudoConsole`), running as your standard unprivileged Windows user.
+- **Fits the Screen You're Using**: The shell takes the phone's width while you use the phone and the window's size when you type on the PC, so output never needs sideways scrolling. History survives the switch.
+- **PC Usage on the Phone**: Tap the gauge icon for live CPU, RAM, GPU and VRAM (GPU figures need an NVIDIA card). Sampled only while the panel is open.
 - **AI Agent Integration (MCP)**: Local loopback Model Context Protocol server (`127.0.0.1`) for Claude Desktop and Antigravity CLI.
 
 ---
@@ -94,6 +96,8 @@ Add this configuration to your `claude_desktop_config.json` or Antigravity confi
 
 Now your AI assistant can notify your phone whenever a long-running compile or analysis task finishes!
 
+> **Upgrade note (0.2.0):** update the PC app and the Android app together: the PC now tells the phone each terminal's size. The relay and `omnilink-mcp.exe` are unaffected.
+>
 > **Upgrade note:** handshake v2 and sealed notifications are not compatible with older builds. Redeploy the relay first, then update the PC app, `omnilink-mcp.exe` and the Android app together.
 
 ---

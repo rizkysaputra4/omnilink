@@ -8,6 +8,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -30,6 +31,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -37,11 +40,19 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 /** Connection state derived from the tunnel client's free-form status text. */
 enum class LinkState { Idle, Connecting, Connected, Error }
@@ -195,6 +206,47 @@ fun KeyChip(
                     fontWeight = FontWeight.Medium
                 )
             }
+        }
+    }
+}
+
+/** A terminal key that repeats while held, like on a real keyboard. */
+@Composable
+fun RepeatingKeyChip(icon: ImageVector, description: String, onKey: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val key by rememberUpdatedState(onKey)
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = Omni.Card,
+        border = BorderStroke(1.dp, Omni.Border),
+        modifier = Modifier
+            .height(34.dp)
+            .semantics {
+                contentDescription = description
+                onClick { key(); true }
+            }
+            .pointerInput(Unit) {
+                var repeating: Job? = null
+                detectTapGestures(
+                    onPress = {
+                        tryAwaitRelease()
+                        repeating?.cancel()
+                    },
+                    // Not on press: the row scrolls, and a swipe shouldn't type.
+                    onLongPress = {
+                        repeating = scope.launch {
+                            while (isActive) {
+                                key()
+                                delay(60)
+                            }
+                        }
+                    },
+                    onTap = { key() }
+                )
+            }
+    ) {
+        Box(Modifier.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
+            Icon(icon, contentDescription = null, tint = Omni.Text, modifier = Modifier.size(16.dp))
         }
     }
 }

@@ -52,6 +52,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.Backspace
 import androidx.compose.material.icons.automirrored.filled.KeyboardReturn
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -72,11 +73,14 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -88,6 +92,8 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.google.gson.Gson
 import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
@@ -95,6 +101,7 @@ import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
 import com.omnilink.android.network.TunnelWebSocketClient
 import com.omnilink.android.service.NotificationService
+import com.omnilink.android.terminal.LiveInput
 import com.omnilink.android.terminal.TerminalScreen
 import com.omnilink.android.ui.*
 import kotlinx.coroutines.launch
@@ -108,14 +115,15 @@ data class PairingData(
     val pin: String
 )
 
+// Renamed from "fit_screen_width" so phones that had it off start with the reworked fit mode.
+private const val FIT_WIDTH_PREF = "fit_width_v2"
+
 class TerminalTab(
     val id: Int,
     var title: String,
     val screen: TerminalScreen = TerminalScreen(),
     val listState: LazyListState = LazyListState()
-) {
-    var revision by mutableStateOf(0)
-}
+)
 
 data class PushNotificationMsg(
     val channel: String?,
@@ -269,16 +277,56 @@ class MainActivity : ComponentActivity() {
         val tabs = remember { mutableStateListOf(TerminalTab(0, "Terminal 1")) }
         var activeTabId by remember { mutableStateOf(0) }
         val activeTab = tabs.find { it.id == activeTabId } ?: tabs.firstOrNull() ?: TerminalTab(0, "Terminal 1")
-        var liveInput by remember { mutableStateOf("") }
+        var liveInput by remember { mutableStateOf(emptyInputField()) }
         var ctrlArmed by remember { mutableStateOf(false) }
         var altArmed by remember { mutableStateOf(false) }
         var terminalFontSize by remember { mutableFloatStateOf(prefs.getFloat("terminal_font_size", 11f)) }
-        var fitScreenWidth by remember { mutableStateOf(prefs.getBoolean("fit_screen_width", true)) }
+        var fitScreenWidth by remember { mutableStateOf(prefs.getBoolean(FIT_WIDTH_PREF, true)) }
         var isFullScreen by remember { mutableStateOf(prefs.getBoolean("fullscreen_mode", false)) }
+
+        var gridSize by remember { mutableStateOf<GridSize?>(null) }
+        var showStats by remember { mutableStateOf(prefs.getBoolean("show_stats", false)) }
+        var pcStats by remember { mutableStateOf<PcStats?>(null) }
+
+        val toggleStats = {
+            showStats = !showStats
+            prefs.edit().putBoolean("show_stats", showStats).apply()
+        }
+
+        // The PC only samples its usage while the panel is actually on screen.
+        val lifecycleOwner = LocalLifecycleOwner.current
+        var inForeground by remember { mutableStateOf(true) }
+        DisposableEffect(lifecycleOwner) {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_START) inForeground = true
+                if (event == Lifecycle.Event.ON_STOP) inForeground = false
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        }
+        LaunchedEffect(isConnected, showStats, inForeground) {
+            if (!isConnected || !showStats) pcStats = null
+            if (isConnected) tunnelClient?.subscribeStats(showStats && inForeground)
+        }
+
+        /** Takes the active terminal's size back if the PC window has resized it. */
+        val claimSize = {
+            val grid = gridSize
+            val screen = activeTab.screen
+            if (grid != null && (screen.cols != grid.cols || screen.rows != grid.rows)) {
+                tunnelClient?.sendResize(grid.cols, grid.rows, activeTab.id)
+            }
+        }
+        LaunchedEffect(gridSize, activeTabId, isConnected, inForeground) {
+            gridSize?.let { if (isConnected && inForeground) tunnelClient?.sendResize(it.cols, it.rows, activeTabId) }
+        }
+
+        // The input field mirrors one shell line; it means nothing in another terminal.
+        LaunchedEffect(activeTabId) { liveInput = emptyInputField() }
 
         val toggleFitWidth = {
             fitScreenWidth = !fitScreenWidth
-            prefs.edit().putBoolean("fit_screen_width", fitScreenWidth).apply()
+            prefs.edit().putBoolean(FIT_WIDTH_PREF, fitScreenWidth).apply()
         }
 
         val toggleFullScreen = {
@@ -340,23 +388,11 @@ class MainActivity : ComponentActivity() {
                             tab = newTab
                         }
                         tab.screen.feed(text)
-                        tab.revision++
-                        coroutineScope.launch {
-                            if (activeTabId == termId) {
-                                val count = tab.screen.renderedLines.size
-                                if (count > 0) {
-                                    val lastVisible = tab.listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-                                    if (lastVisible >= count - 4 || lastVisible == 0) {
-                                        tab.listState.scrollToItem((count - 1).coerceAtLeast(0))
-                                    }
-                                }
-                            }
-                        }
                     },
                     onStatusChanged = { newStatus ->
                         if (newStatus.startsWith("🔒 Connected")) {
                             // The PC replays full terminal history on every (re)connect.
-                            tabs.forEach { it.screen.clear(); it.revision++ }
+                            tabs.forEach { it.screen.clear() }
                         }
                         status = newStatus
                         isConnected = newStatus.contains("Connected") || newStatus.contains("Active")
@@ -371,10 +407,18 @@ class MainActivity : ComponentActivity() {
                                 if (activeTabId == termId) activeTabId = tabs.first().id
                             } else {
                                 tab.screen.clear()
-                                tab.revision++
                                 tunnelClient?.spawnTerminal(termId)
+                                gridSize?.let { tunnelClient?.sendResize(it.cols, it.rows, termId) }
                             }
                         }
+                    },
+                    onTerminalResized = { termId, cols, rows ->
+                        val tab = tabs.find { it.id == termId }
+                            ?: TerminalTab(termId, "Terminal ${termId + 1}").also { tabs.add(it) }
+                        tab.screen.resize(cols, rows)
+                    },
+                    onStats = { json ->
+                        pcStats = try { Gson().fromJson(json, PcStats::class.java) } catch (_: Exception) { null }
                     }
                 )
                 tunnelClient?.connect()
@@ -486,6 +530,7 @@ class MainActivity : ComponentActivity() {
         }
 
         val sendTerminalCommand = { cmd: String ->
+            claimSize()
             tunnelClient?.sendInput(cmd, activeTabId)
         }
 
@@ -497,6 +542,8 @@ class MainActivity : ComponentActivity() {
             // "run:" makes the PC start the shell with the command already running, instead
             // of typing it into a shell that may still be loading.
             tunnelClient?.spawnTerminal(nextId, if (cmd != null) "run:$cmd" else "")
+            // Right away, so the program's first screen is already drawn for the phone.
+            gridSize?.let { tunnelClient?.sendResize(it.cols, it.rows, nextId) }
         }
 
         val closeTerminalTab = { id: Int ->
@@ -571,6 +618,8 @@ class MainActivity : ComponentActivity() {
                             onFontSize = setFontSize,
                             fitScreenWidth = fitScreenWidth,
                             onToggleFitWidth = toggleFitWidth,
+                            showStats = showStats,
+                            onToggleStats = toggleStats,
                             isFullScreen = isFullScreen,
                             onToggleFullScreen = toggleFullScreen,
                             onCopy = {
@@ -596,87 +645,32 @@ class MainActivity : ComponentActivity() {
                         onNewClaude = { spawnPresetTab("Claude", "claude --dangerously-skip-permissions") }
                     )
 
-                    LaunchedEffect(activeTabId) {
-                        val count = activeTab.screen.renderedLines.size
-                        if (count > 0) {
-                            activeTab.listState.scrollToItem((count - 1).coerceAtLeast(0))
-                        }
+                    if (showStats) {
+                        StatsBar(pcStats, Modifier.padding(start = 10.dp, end = 10.dp, bottom = 8.dp))
                     }
 
-                    // Terminal Output Stream with Native ANSI Color, Responsive Auto-Fit & Native Text Selection
-                    BoxWithConstraints(
+                    val frameShape = RoundedCornerShape(if (isFullScreen) 8.dp else 14.dp)
+                    Box(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
                             .padding(horizontal = if (isFullScreen) 4.dp else 10.dp)
-                            .clip(RoundedCornerShape(if (isFullScreen) 8.dp else 14.dp))
+                            .clip(frameShape)
                             .background(Omni.TermBg)
-                            .border(1.dp, Omni.Border, RoundedCornerShape(if (isFullScreen) 8.dp else 14.dp))
+                            .border(1.dp, Omni.Border, frameShape)
                     ) {
-                        val density = androidx.compose.ui.platform.LocalDensity.current
-                        val textMeasurer = androidx.compose.ui.text.rememberTextMeasurer()
-
-                        val charMeasure = textMeasurer.measure(
-                            "M",
-                            TextStyle(fontFamily = FontFamily.Monospace, fontSize = terminalFontSize.sp)
-                        )
-                        val charWidthPx = max(1f, charMeasure.size.width.toFloat())
-                        val charHeightPx = max(1f, terminalFontSize * 1.35f * density.density)
-
-                        val horizPaddingPx = with(density) { 24.dp.toPx() }
-                        val vertPaddingPx = with(density) { 20.dp.toPx() }
-                        val usableWidthPx = (constraints.maxWidth.toFloat() - horizPaddingPx).coerceAtLeast(100f)
-                        val usableHeightPx = (constraints.maxHeight.toFloat() - vertPaddingPx).coerceAtLeast(100f)
-
-                        val calculatedCols = (usableWidthPx / charWidthPx).toInt().coerceIn(36, 160)
-                        val calculatedRows = (usableHeightPx / charHeightPx).toInt().coerceIn(15, 60)
-
-                        // Dynamically notify host PC PTY to resize whenever phone dimensions or fit mode change!
-                        LaunchedEffect(fitScreenWidth, calculatedCols, calculatedRows, activeTabId, isConnected) {
-                            if (isConnected) {
-                                val targetCols = if (fitScreenWidth) calculatedCols else 100
-                                val targetRows = if (fitScreenWidth) calculatedRows else 30
-                                tunnelClient?.sendResize(targetCols, targetRows, activeTabId)
-                                activeTab.screen.resize(targetCols, targetRows)
-                            }
-                        }
-
-                        SelectionContainer(modifier = Modifier.fillMaxSize()) {
-                            val contentModifier = if (fitScreenWidth) {
-                                Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 10.dp)
-                            } else {
-                                Modifier.fillMaxSize().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 10.dp)
-                            }
-
-                            Box(modifier = contentModifier) {
-                                key(activeTab.id) {
-                                    val tabListState = activeTab.listState
-                                    val lines = activeTab.screen.renderedLines
-                                    LazyColumn(
-                                        state = tabListState,
-                                        modifier = if (fitScreenWidth) Modifier.fillMaxWidth() else Modifier.wrapContentWidth()
-                                    ) {
-                                        @Suppress("UNUSED_VARIABLE")
-                                        val rev = activeTab.revision
-                                        items(
-                                            count = lines.size,
-                                            key = { index -> index }
-                                        ) { index ->
-                                            val annotatedLine = lines.getOrNull(index)
-                                            if (annotatedLine != null) {
-                                                Text(
-                                                    text = annotatedLine,
-                                                    color = Omni.TermText,
-                                                    fontFamily = FontFamily.Monospace,
-                                                    fontSize = terminalFontSize.sp,
-                                                    lineHeight = (terminalFontSize * 1.35f).sp,
-                                                    softWrap = fitScreenWidth
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                        key(activeTab.id) {
+                            TerminalView(
+                                screen = activeTab.screen,
+                                listState = activeTab.listState,
+                                fontSize = terminalFontSize,
+                                fitWidth = fitScreenWidth,
+                                isFullScreen = isFullScreen,
+                                onGridSize = { gridSize = it },
+                                onFitToPhone = { claimSize() },
+                                onInput = { tunnelClient?.sendInput(it, activeTabId) },
+                                modifier = Modifier.fillMaxSize()
+                            )
                         }
 
                         if (isFullScreen) {
@@ -705,9 +699,14 @@ class MainActivity : ComponentActivity() {
                             ctrlArmed = false
                             altArmed = false
                             // Special keys (history, completion, Ctrl+C...) change the shell's line
-                            // behind the input field's back; start fresh so later backspaces
-                            // don't delete the wrong number of characters.
-                            liveInput = ""
+                            // behind the input field's back, so the field starts fresh. Backspace
+                            // keeps working: see LiveInput.
+                            liveInput = emptyInputField()
+                        },
+                        onClear = {
+                            claimSize()
+                            tunnelClient?.clearInput(activeTabId)
+                            liveInput = emptyInputField()
                         },
                         ctrlArmed = ctrlArmed,
                         altArmed = altArmed,
@@ -717,34 +716,35 @@ class MainActivity : ComponentActivity() {
 
                     TerminalInputBar(
                         value = liveInput,
-                        onValueChange = { newVal ->
-                            val typedOneKey = newVal.length == liveInput.length + 1 && newVal.startsWith(liveInput)
-                            if ((ctrlArmed || altArmed) && typedOneKey) {
-                                // Send the modified key and keep it out of the field.
-                                tunnelClient?.sendInput(
-                                    applyModifiers(newVal.substring(liveInput.length), ctrlArmed, altArmed),
-                                    activeTabId
+                        onValueChange = { new ->
+                            // Diffed against the state, not the last composed value: fast typing
+                            // delivers several edits between two compositions.
+                            val before = liveInput.text
+                            if (new.text == before) {
+                                // Only the caret moved; keep it out of the invisible padding.
+                                val pad = LiveInput.padding(before)
+                                liveInput = new.copy(
+                                    selection = TextRange(max(pad, new.selection.start), max(pad, new.selection.end))
                                 )
-                                ctrlArmed = false
-                                altArmed = false
-                                liveInput = ""
-                            } else if (newVal != liveInput) {
-                                // Diff from the common prefix so IME edits only resend what changed.
-                                // Backspace must be DEL (0x7F): ConPTY treats BS (0x08) as
-                                // Ctrl+Backspace, which shells interpret as "delete word".
-                                val common = liveInput.commonPrefixWith(newVal).length
-                                val removed = liveInput.length - common
-                                val added = newVal.substring(common)
-                                val payload = "\u007f".repeat(removed) + added
-                                if (payload.isNotEmpty()) {
-                                    tunnelClient?.sendInput(payload, activeTabId)
+                            } else {
+                                val keys = LiveInput.keys(before, new.text)
+                                val typedOneKey = keys.length == 1 && keys != "\u007f"
+                                if ((ctrlArmed || altArmed) && typedOneKey) {
+                                    // Send the modified key and keep it out of the field.
+                                    sendTerminalCommand(applyModifiers(keys, ctrlArmed, altArmed))
+                                    ctrlArmed = false
+                                    altArmed = false
+                                    liveInput = emptyInputField()
+                                } else {
+                                    if (keys.isNotEmpty()) sendTerminalCommand(keys)
+                                    val outOfPadding = LiveInput.padding(new.text) == 0
+                                    liveInput = if (outOfPadding) emptyInputField(LiveInput.strip(new.text)) else new
                                 }
-                                liveInput = newVal
                             }
                         },
                         onSubmit = {
-                            tunnelClient?.sendInput("\r", activeTabId)
-                            liveInput = ""
+                            sendTerminalCommand("\r")
+                            liveInput = emptyInputField()
                         }
                     )
                 }
@@ -821,6 +821,8 @@ private fun ConnectedTopBar(
     onFontSize: (Float) -> Unit,
     fitScreenWidth: Boolean,
     onToggleFitWidth: () -> Unit,
+    showStats: Boolean,
+    onToggleStats: () -> Unit,
     isFullScreen: Boolean,
     onToggleFullScreen: () -> Unit,
     onCopy: () -> Unit,
@@ -863,11 +865,11 @@ private fun ConnectedTopBar(
             )
         }
 
-        IconButton(onClick = onToggleFitWidth) {
+        IconButton(onClick = onToggleStats) {
             Icon(
-                if (fitScreenWidth) Icons.Default.FitScreen else Icons.Default.AspectRatio,
-                contentDescription = if (fitScreenWidth) "Fit Screen Active" else "Fixed Grid Active",
-                tint = if (fitScreenWidth) Omni.Accent else Omni.Muted,
+                Icons.Default.Speed,
+                contentDescription = if (showStats) "Hide PC usage" else "Show PC usage",
+                tint = if (showStats) Omni.Accent else Omni.Muted,
                 modifier = Modifier.size(20.dp)
             )
         }
@@ -1050,6 +1052,7 @@ private fun TerminalTabStrip(
 @Composable
 private fun ExtraKeysRow(
     onKey: (String) -> Unit,
+    onClear: () -> Unit,
     ctrlArmed: Boolean,
     altArmed: Boolean,
     onToggleCtrl: () -> Unit,
@@ -1078,11 +1081,15 @@ private fun ExtraKeysRow(
         )
         KeyChip(label = "Esc", onClick = { onKey("\u001b") })
         KeyChip(label = "Tab", onClick = { onKey("\t") })
+        RepeatingKeyChip(Icons.AutoMirrored.Filled.Backspace, "Backspace") { onKey("\u007f") }
+        KeyChip(label = "Clear", onClick = onClear)
         KeyChip(label = "Ctrl+C", onClick = { onKey("\u0003") }, tint = Omni.Danger, background = Omni.Danger.copy(alpha = 0.08f))
         KeyChip(icon = Icons.Default.KeyboardArrowUp, onClick = { onKey("\u001b[A") })
         KeyChip(icon = Icons.Default.KeyboardArrowDown, onClick = { onKey("\u001b[B") })
         KeyChip(icon = Icons.Default.KeyboardArrowLeft, onClick = { onKey("\u001b[D") })
         KeyChip(icon = Icons.Default.KeyboardArrowRight, onClick = { onKey("\u001b[C") })
+        KeyChip(label = "Home", onClick = { onKey("\u001b[H") })
+        KeyChip(label = "End", onClick = { onKey("\u001b[F") })
         KeyChip(label = "y", onClick = { onKey("y\r") })
         KeyChip(label = "n", onClick = { onKey("n\r") })
         KeyChip(label = "Space", onClick = { onKey(" ") })
@@ -1119,10 +1126,16 @@ private fun applyModifiers(key: String, ctrl: Boolean, alt: Boolean): String {
     return if (alt) "\u001b$out" else out
 }
 
+/** Input field content with full padding (see [LiveInput]) and the caret at the end. */
+private fun emptyInputField(text: String = ""): TextFieldValue {
+    val padded = LiveInput.PAD + text
+    return TextFieldValue(padded, TextRange(padded.length))
+}
+
 @Composable
 private fun TerminalInputBar(
-    value: String,
-    onValueChange: (String) -> Unit,
+    value: TextFieldValue,
+    onValueChange: (TextFieldValue) -> Unit,
     onSubmit: () -> Unit,
 ) {
     Row(
@@ -1144,7 +1157,7 @@ private fun TerminalInputBar(
             Text(">", color = Omni.Accent, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 15.sp)
             Spacer(Modifier.width(10.dp))
             Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                if (value.isEmpty()) {
+                if (LiveInput.strip(value.text).isEmpty()) {
                     Text("Type to stream keystrokes...", color = Omni.Subtle, style = MaterialTheme.typography.bodyMedium)
                 }
                 BasicTextField(

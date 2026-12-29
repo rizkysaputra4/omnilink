@@ -21,7 +21,9 @@ class TunnelWebSocketClient(
     private val authTokenHex: String,
     private val onOutputReceived: (termId: Int, text: String) -> Unit,
     private val onStatusChanged: (String) -> Unit,
-    private val onTerminalClosed: (termId: Int) -> Unit = {}
+    private val onTerminalClosed: (termId: Int) -> Unit = {},
+    private val onTerminalResized: (termId: Int, cols: Int, rows: Int) -> Unit = { _, _, _ -> },
+    private val onStats: (json: String) -> Unit = {}
 ) {
     private val client = OkHttpClient.Builder()
         .pingInterval(15, TimeUnit.SECONDS)
@@ -49,6 +51,7 @@ class TunnelWebSocketClient(
         isManualDisconnect = false
         isPaired = false
         crypto = CryptoEngine()
+        pendingUtf8Map.clear()
         reconnectJob?.cancel()
         // Drop any previous socket so its late callbacks can't spawn a second reconnect loop.
         webSocket?.cancel()
@@ -249,6 +252,13 @@ class TunnelWebSocketClient(
                             onOutputReceived(0, text)
                         }
                     }
+                    0x05 -> { // Resize: the PC changed a terminal's size and replays it next
+                        if (payload.size >= 8) {
+                            val b = ByteBuffer.wrap(payload)
+                            onTerminalResized(b.int, b.short.toInt() and 0xFFFF, b.short.toInt() and 0xFFFF)
+                        }
+                    }
+                    0x0D -> onStats(String(payload, Charsets.UTF_8))
                     0x06 -> { // Ping
                         val pong = encodeFrame(0x07, payload)
                         sendEncrypted(pong)
@@ -302,6 +312,17 @@ class TunnelWebSocketClient(
         buf.putInt(termId)
         val frame = encodeFrame(0x0A, buf.array()) // CloseTerminal
         sendEncrypted(frame)
+    }
+
+    /** Empties the line being edited on the PC; the PC knows which keys the program needs. */
+    fun clearInput(termId: Int) {
+        if (!isPaired) return
+        sendEncrypted(encodeFrame(0x0B, ByteBuffer.allocate(4).putInt(termId).array()))
+    }
+
+    fun subscribeStats(on: Boolean) {
+        if (!isPaired) return
+        sendEncrypted(encodeFrame(0x0C, byteArrayOf(if (on) 1 else 0)))
     }
 
     fun sendResize(cols: Int, rows: Int, termId: Int = 0) {

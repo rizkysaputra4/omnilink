@@ -11,11 +11,12 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use eframe::egui::{self, Color32, RichText, Vec2};
 
+mod keys;
 #[cfg(windows)]
 mod tray;
 use omnilink_core::{
-    spawn_terminal_instance, spawn_terminal_with_command, SharedBroadcaster,
-    SharedTerminalRegistry, TunnelHostSession,
+    mirror, spawn_terminal_instance, spawn_terminal_with_command, SharedBroadcaster,
+    SharedTerminalRegistry, TerminalSession, TunnelHostSession,
 };
 use omnilink_proto::{KeyPair, PairingPayload};
 use qrcode::QrCode;
@@ -432,6 +433,78 @@ fn ansi_idx_to_color32(idx: u8) -> Color32 {
     }
 }
 
+/// Rows of the live screen down to the last one with text or the cursor.
+fn screen_rows_in_use(screen: &omnilink_core::vt100::Screen) -> usize {
+    let (rows, cols) = screen.size();
+    let has_text = |r: &u16| {
+        (0..cols.get()).any(|c| {
+            screen.cell(*r, c).is_some_and(|cell| cell.has_contents() && cell.contents() != " ")
+        })
+    };
+    let last = (0..rows.get()).rev().find(has_text).unwrap_or(0);
+    usize::from(last.max(screen.cursor_position().0)) + 1
+}
+
+fn terminal_row(
+    screen: &omnilink_core::vt100::Screen,
+    row: u16,
+    cursor_col: Option<u16>,
+    focused: bool,
+    font: &egui::FontId,
+) -> egui::text::LayoutJob {
+    use omnilink_core::vt100::Color as VtColor;
+
+    let mut job = egui::text::LayoutJob::default();
+    // History lines may be wider than the current screen, so go by the row, not the size.
+    let mut col = 0;
+    while let Some(cell) = screen.cell(row, col) {
+        let is_cursor = cursor_col == Some(col);
+        col += 1;
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        let mut fg = ansi_color_to_color32(cell.fgcolor(), TERM_TEXT);
+        let mut bg = match cell.bgcolor() {
+            VtColor::Default => Color32::TRANSPARENT,
+            other => ansi_color_to_color32(other, Color32::TRANSPARENT),
+        };
+        if cell.inverse() {
+            std::mem::swap(&mut fg, &mut bg);
+            if fg == Color32::TRANSPARENT {
+                fg = TERM_BG;
+            }
+        }
+        if cell.dim() {
+            fg = fg.gamma_multiply(0.6);
+        }
+        if is_cursor {
+            (fg, bg) = (TERM_BG, if focused { ACCENT } else { MUTED });
+        }
+        let underline = if cell.underline() {
+            egui::Stroke::new(1.0_f32, fg)
+        } else {
+            egui::Stroke::NONE
+        };
+        let format = egui::text::TextFormat {
+            font_id: font.clone(),
+            color: fg,
+            background: bg,
+            underline,
+            ..Default::default()
+        };
+        let text = if cell.has_contents() { cell.contents() } else { " " };
+        // Merge equal neighbours: one section per cell makes layout needlessly slow.
+        match job.sections.last_mut() {
+            Some(last) if last.format == format => {
+                job.text.push_str(text);
+                last.byte_range.end = job.text.len();
+            }
+            _ => job.append(text, 0.0, format),
+        }
+    }
+    job
+}
+
 // ==============================================================================
 // GUI Application State with Mirrored Terminal
 // ==============================================================================
@@ -463,6 +536,13 @@ struct OmniLinkGui {
     broadcaster: SharedBroadcaster,
     active_term_id: u32,
     pc_command_input: String,
+    /// Jump back to the live screen, e.g. after typing while scrolled up.
+    scroll_to_live: bool,
+    /// Wheel travel not yet passed on to a full-screen program.
+    wheel_remainder: f32,
+    /// Size the terminal panel wants, and since when, so dragging the window edge
+    /// doesn't resize the shell on every frame.
+    wanted_size: ((u16, u16), Instant),
 
     // Tray / background behaviour
     #[cfg(windows)]
@@ -527,6 +607,9 @@ impl OmniLinkGui {
             broadcaster,
             active_term_id: 0,
             pc_command_input: String::new(),
+            scroll_to_live: false,
+            wheel_remainder: 0.0,
+            wanted_size: ((0, 0), Instant::now()),
             #[cfg(windows)]
             tray,
             #[cfg(windows)]
@@ -677,10 +760,21 @@ impl OmniLinkGui {
         self.start_service();
     }
 
-    fn send_keystroke_to_active(&self, input: &[u8]) {
-        if let Some(term) = self.terminals.lock().unwrap().get(&self.active_term_id) {
+    fn active_terminal(&self) -> Option<Arc<TerminalSession>> {
+        self.terminals.lock().unwrap().get(&self.active_term_id).cloned()
+    }
+
+    fn send_keystroke_to_active(&mut self, input: &[u8]) {
+        if let Some(term) = self.active_terminal() {
+            self.claim_terminal(&term);
             let _ = term.write_input(input);
         }
+    }
+
+    /// Using a terminal here takes its size back from the phone and shows the live screen.
+    fn claim_terminal(&mut self, term: &TerminalSession) {
+        term.phone_sized.store(false, Ordering::Relaxed);
+        self.scroll_to_live = true;
     }
 
     fn spawn_tab(&mut self, startup_cmd: Option<&str>) {
@@ -1163,110 +1257,146 @@ impl OmniLinkGui {
             return;
         };
 
-        egui::ScrollArea::both()
-            .auto_shrink([false; 2])
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                let parser = term.parser.lock().unwrap();
-                let screen = parser.screen();
-                let (rows_nz, cols_nz) = screen.size();
-                let rows = rows_nz.get();
-                let cols = cols_nz.get();
-                let cursor = screen.cursor_position();
-                let hide_cursor = screen.hide_cursor();
+        const ROW_GAP: f32 = 1.0;
+        let font = egui::FontId::monospace(13.0);
+        let (char_w, row_h) = ui.fonts(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
+        let area = ui.available_rect_before_wrap();
 
-                let mut last_row = rows.saturating_sub(1);
-                while last_row > 0 {
-                    let mut empty = true;
-                    for c in 0..cols {
-                        if let Some(cell) = screen.cell(last_row, c) {
-                            if cell.has_contents() && cell.contents() != " " {
-                                empty = false;
-                                break;
-                            }
-                        }
-                    }
-                    if !empty {
-                        break;
-                    }
-                    last_row -= 1;
-                }
-                let max_row = last_row.max(cursor.0).min(rows.saturating_sub(1));
+        self.fit_terminal(ui, &term, char_w, row_h + ROW_GAP, area.size());
 
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    for r in 0..=max_row {
-                        let mut job = egui::text::LayoutJob::default();
-                        let mut c = 0;
-                        while c < cols {
-                            if let Some(cell) = screen.cell(r, c) {
-                                if cell.is_wide_continuation() {
-                                    c += 1;
-                                    continue;
-                                }
-                                let text = if cell.has_contents() {
-                                    cell.contents()
-                                } else {
-                                    " "
-                                };
-
-                                let is_cursor = !hide_cursor && r == cursor.0 && c == cursor.1;
-
-                                let mut fg = ansi_color_to_color32(cell.fgcolor(), TERM_TEXT);
-                                let mut bg = match cell.bgcolor() {
-                                    omnilink_core::vt100::Color::Default => Color32::TRANSPARENT,
-                                    other => ansi_color_to_color32(other, Color32::TRANSPARENT),
-                                };
-
-                                if cell.inverse() || is_cursor {
-                                    std::mem::swap(&mut fg, &mut bg);
-                                    if bg == Color32::TRANSPARENT {
-                                        bg = ACCENT;
-                                        fg = TERM_BG;
-                                    }
-                                }
-
-                                if cell.dim() {
-                                    fg = fg.gamma_multiply(0.6);
-                                }
-
-                                let font_id = egui::FontId::monospace(13.0);
-                                job.append(
-                                    text,
-                                    0.0,
-                                    egui::text::TextFormat {
-                                        font_id,
-                                        color: fg,
-                                        background: bg,
-                                        underline: if cell.underline() {
-                                            egui::Stroke::new(1.0_f32, fg)
-                                        } else {
-                                            egui::Stroke::NONE
-                                        },
-                                        ..Default::default()
-                                    },
-                                );
-                            } else {
-                                job.append(
-                                    " ",
-                                    0.0,
-                                    egui::text::TextFormat {
-                                        font_id: egui::FontId::monospace(13.0),
-                                        color: TERM_TEXT,
-                                        ..Default::default()
-                                    },
-                                );
-                            }
-                            c += 1;
-                        }
-
-                        ui.add(
-                            egui::Label::new(job)
-                                .wrap_mode(egui::TextWrapMode::Extend)
-                        );
-                    }
-                });
+        // Clicking the terminal focuses it. Tracked by hand because the selectable text
+        // on top would swallow a click on the area itself.
+        let id = ui.id().with(("terminal", term.term_id));
+        ui.interact(area, id, egui::Sense::focusable_noninteractive());
+        let pressed_here = ui.input(|i| i.pointer.primary_pressed())
+            && ui.rect_contains_pointer(area);
+        if pressed_here {
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+        let focused = ui.memory(|m| m.has_focus(id));
+        if focused {
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    id,
+                    egui::EventFilter {
+                        tab: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: true,
+                    },
+                )
             });
+            self.forward_keys(ui, &term);
+        }
+        self.forward_wheel(ui, &term, area, char_w, row_h + ROW_GAP);
+
+        let mut parser = term.parser.lock().unwrap();
+        let screen = parser.screen_mut();
+        let history = screen.scrollback_len();
+        let cursor = screen.cursor_position();
+        let show_cursor = !screen.hide_cursor();
+        let total = history + screen_rows_in_use(screen);
+
+        let mut scroll = egui::ScrollArea::both()
+            .id_salt(("terminal_scroll", term.term_id))
+            .auto_shrink([false; 2])
+            .stick_to_bottom(true);
+        if std::mem::take(&mut self.scroll_to_live) {
+            scroll = scroll.vertical_scroll_offset(total as f32 * (row_h + ROW_GAP));
+        }
+        ui.spacing_mut().item_spacing.y = ROW_GAP;
+        scroll.show_rows(ui, row_h, total, |ui, visible| {
+            for line in visible {
+                // Bring the line on screen: history lines become the top row.
+                let row = if line < history {
+                    screen.set_scrollback(history - line);
+                    0
+                } else {
+                    screen.set_scrollback(0);
+                    (line - history) as u16
+                };
+                let cursor_col = (show_cursor && line == history + usize::from(cursor.0))
+                    .then_some(cursor.1);
+                let job = terminal_row(screen, row, cursor_col, focused, &font);
+                ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend));
+            }
+        });
+        screen.set_scrollback(0);
+        drop(parser);
+
+        if term.phone_sized.load(Ordering::Relaxed) {
+            let button = secondary("Sized for phone · Fit to window");
+            let size = Vec2::new(220.0, 28.0);
+            let pos = egui::pos2(area.right() - size.x - 12.0, area.top());
+            if ui
+                .put(egui::Rect::from_min_size(pos, size), button)
+                .on_hover_text("Typing here does this too")
+                .clicked()
+            {
+                self.claim_terminal(&term);
+            }
+        }
+    }
+
+    /// Keeps the shell as wide and tall as the panel, unless the phone is using it.
+    fn fit_terminal(&mut self, ui: &egui::Ui, term: &TerminalSession, char_w: f32, row_h: f32, area: Vec2) {
+        let bar = ui.spacing().scroll.allocated_width();
+        let cols = ((area.x - bar) / char_w).floor().clamp(20.0, 400.0) as u16;
+        let rows = (area.y / row_h).floor().clamp(5.0, 200.0) as u16;
+        if self.wanted_size.0 != (cols, rows) {
+            self.wanted_size = ((cols, rows), Instant::now());
+        }
+        let settled = self.wanted_size.1.elapsed() > Duration::from_millis(250);
+        if settled && !term.phone_sized.load(Ordering::Relaxed) && term.size() != (cols, rows) {
+            if let Err(e) = term.resize(cols, rows) {
+                warn!("Could not resize terminal: {:?}", e);
+            }
+        }
+    }
+
+    fn forward_keys(&mut self, ui: &egui::Ui, term: &TerminalSession) {
+        let bracketed = term.parser.lock().unwrap().screen().bracketed_paste();
+        let selecting = egui::text_selection::LabelSelectionState::load(ui.ctx()).has_selection();
+        let bytes: Vec<u8> = ui.input(|i| {
+            i.events
+                .iter()
+                // With text selected, Ctrl+C copies it instead of interrupting.
+                .filter(|e| !(selecting && matches!(e, egui::Event::Copy)))
+                .filter_map(|e| keys::event_bytes(e, i.modifiers, bracketed))
+                .flatten()
+                .collect()
+        });
+        if !bytes.is_empty() {
+            self.claim_terminal(term);
+            let _ = term.write_input(&bytes);
+        }
+    }
+
+    /// Full-screen programs scroll themselves; everything else scrolls our history.
+    fn forward_wheel(&mut self, ui: &egui::Ui, term: &TerminalSession, area: egui::Rect, char_w: f32, row_h: f32) {
+        let Some(pos) = ui.input(|i| i.pointer.hover_pos()).filter(|_| ui.rect_contains_pointer(area)) else {
+            return;
+        };
+        let col = ((pos.x - area.left()) / char_w) as u16;
+        let row = ((pos.y - area.top()) / row_h) as u16;
+        let step = |up| {
+            let parser = term.parser.lock().unwrap();
+            let (rows, cols) = parser.screen().size();
+            mirror::wheel_input(parser.screen(), up, col.min(cols.get() - 1), row.min(rows.get() - 1))
+        };
+        if step(true).is_none() {
+            self.wheel_remainder = 0.0;
+            return;
+        }
+        self.wheel_remainder += ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
+        let notch = 3.0 * row_h;
+        while self.wheel_remainder.abs() >= notch {
+            let up = self.wheel_remainder > 0.0;
+            self.wheel_remainder -= notch.copysign(self.wheel_remainder);
+            if let Some(bytes) = step(up) {
+                let _ = term.write_input(&bytes);
+            }
+        }
     }
 
     fn ui_input_bar(&mut self, ui: &mut egui::Ui) {
@@ -1280,17 +1410,26 @@ impl OmniLinkGui {
                 // Quick keys
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    let keys: [(&str, &[u8], &str); 6] = [
+                    let keys: [(&str, &[u8], &str); 9] = [
                         ("Enter", b"\r", "Send Enter"),
                         ("Esc", b"\x1b", "Send Escape"),
                         ("Ctrl+C", b"\x03", "Interrupt running command"),
                         ("Tab", b"\t", "Send Tab (autocomplete)"),
                         ("↑", b"\x1b[A", "Previous command"),
                         ("↓", b"\x1b[B", "Next command"),
+                        ("←", b"\x1b[D", "Move left"),
+                        ("→", b"\x1b[C", "Move right"),
+                        ("Bksp", b"\x7f", "Delete one character"),
                     ];
                     for (label, seq, hint) in keys {
                         if ui.add(chip(label)).on_hover_text(hint).clicked() {
                             self.send_keystroke_to_active(seq);
+                        }
+                    }
+                    if ui.add(chip("Clear")).on_hover_text("Delete everything typed so far").clicked() {
+                        if let Some(term) = self.active_terminal() {
+                            self.claim_terminal(&term);
+                            let _ = term.clear_input();
                         }
                     }
 
@@ -1299,7 +1438,7 @@ impl OmniLinkGui {
                             let clean = {
                                 let map = self.terminals.lock().unwrap();
                                 map.get(&self.active_term_id)
-                                    .map(|t| t.display_text.lock().unwrap().clone())
+                                    .map(|t| mirror::full_text(t.parser.lock().unwrap().screen()))
                                     .unwrap_or_default()
                             };
                             let ctx = ui.ctx().clone();
@@ -1338,7 +1477,7 @@ impl OmniLinkGui {
                                     .frame(false)
                                     .font(egui::FontId::monospace(13.5))
                                     .hint_text(
-                                        RichText::new("Type a command — mirrored live to your phone")
+                                        RichText::new("Type a command, or click the terminal and type there")
                                             .color(SUBTLE),
                                     )
                                     .desired_width(ui.available_width() - 84.0)
@@ -1457,4 +1596,144 @@ fn run_cli_mode(config: HostConfig) -> anyhow::Result<()> {
         }
         Ok(())
     })
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use egui::{Event, Key, Modifiers, MouseWheelUnit, PointerButton};
+
+    /// The real terminal area with a real shell, fed synthetic input.
+    struct Harness {
+        ctx: egui::Context,
+        app: OmniLinkGui,
+        time: f64,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let terminals: SharedTerminalRegistry = Default::default();
+            let broadcaster: SharedBroadcaster = Default::default();
+            spawn_terminal_instance(0, "cmd.exe".into(), &terminals, &broadcaster, &Default::default())
+                .expect("spawn cmd");
+            let app = OmniLinkGui {
+                config: HostConfig::generate_new("wss://unused.invalid", "cmd.exe"),
+                is_running: true,
+                active_killswitch: None,
+                qr_texture: None,
+                logo_texture: None,
+                pairing_url: String::new(),
+                pairing_json: String::new(),
+                logs: Default::default(),
+                selected_shell: "cmd.exe".into(),
+                terminals,
+                broadcaster,
+                active_term_id: 0,
+                pc_command_input: String::new(),
+                scroll_to_live: false,
+                wheel_remainder: 0.0,
+                wanted_size: ((0, 0), Instant::now()),
+                tray: None,
+                autostart: false,
+                quitting: false,
+                keep_hidden_until: None,
+                confirm_reset: false,
+                show_activity: false,
+                toast: None,
+            };
+            Self { ctx: egui::Context::default(), app, time: 0.0 }
+        }
+
+        /// Runs one frame and returns all text drawn in it.
+        fn frame(&mut self, events: Vec<Event>) -> String {
+            self.time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 640.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let out = self.ctx.run(input, |ctx| self.app.ui_terminal_area(ctx));
+            let texts = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().trim_end().to_string()),
+                _ => None,
+            });
+            texts.collect::<Vec<_>>().join("\n")
+        }
+
+        fn until(&mut self, what: &str, cond: impl Fn(&str) -> bool) -> String {
+            let start = Instant::now();
+            loop {
+                let shown = self.frame(vec![]);
+                if cond(&shown) {
+                    return shown;
+                }
+                assert!(start.elapsed() < Duration::from_secs(10), "timed out: {what}\n{shown}");
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+
+        fn click(&mut self, x: f32, y: f32) {
+            let pos = egui::pos2(x, y);
+            self.frame(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let button = PointerButton::Primary;
+                self.frame(vec![Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }]);
+            }
+        }
+
+        fn key(&mut self, key: Key) {
+            let modifiers = Modifiers::NONE;
+            self.frame(vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]);
+        }
+
+        fn wheel(&mut self, lines: f32) {
+            let unit = MouseWheelUnit::Line;
+            self.frame(vec![Event::MouseWheel { unit, delta: Vec2::new(0.0, lines), modifiers: Modifiers::NONE }]);
+            for _ in 0..20 {
+                self.frame(vec![]);
+            }
+        }
+    }
+
+    #[test]
+    fn type_edit_scroll_and_fit() {
+        let mut h = Harness::new();
+        h.until("prompt", |s| s.contains('>'));
+
+        // Click the terminal and type straight into it, fixing a typo with Backspace.
+        h.click(400.0, 300.0);
+        h.frame(vec![Event::Text("for /L %i in (1,1,80) do @echo row%ix".into())]);
+        h.key(Key::Backspace);
+        h.key(Key::Enter);
+        let live = h.until("output", |s| s.lines().any(|l| l == "row80"));
+        assert!(!live.lines().any(|l| l == "row5"));
+
+        // The wheel reaches the oldest output.
+        h.wheel(200.0);
+        let top = h.frame(vec![]);
+        assert!(top.lines().any(|l| l == "row5"), "{top}");
+        assert!(!top.lines().any(|l| l == "row80"));
+
+        // Typing returns to the live screen; recalled commands can be edited and cleared.
+        h.key(Key::ArrowUp);
+        h.until("recalled command", |s| s.trim_end().contains("echo row%i") && s.contains("row80"));
+        h.key(Key::Escape);
+        h.frame(vec![Event::Text("marker".into())]);
+        h.until("cleared line", |s| s.lines().any(|l| l.ends_with(">marker")));
+
+        // The shell matches the window, unless the phone has taken over its size.
+        let term = h.app.active_terminal().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        h.frame(vec![]);
+        let fitted = term.size();
+        assert_ne!(fitted, (100, 30));
+        term.phone_sized.store(true, Ordering::Relaxed);
+        term.resize(50, 40).unwrap();
+        h.until("phone notice", |s| s.contains("Fit to window"));
+        assert_eq!(term.size(), (50, 40));
+        h.frame(vec![Event::Text("x".into())]);
+        h.until("size taken back", |s| !s.contains("Fit to window"));
+        assert_eq!(term.size(), fitted);
+    }
 }

@@ -11,8 +11,8 @@ android {
         applicationId = "com.omnilink.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -33,6 +33,9 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+    testOptions {
+        unitTests.isReturnDefaultValues = true
     }
     buildFeatures {
         compose = true
@@ -70,4 +73,6 @@ dependencies {
 
     // Crypto: Bouncy Castle for X25519 & ChaCha20-Poly1305
     implementation("org.bouncycastle:bcprov-jdk18on:1.77")
+
+    testImplementation("junit:junit:4.13.2")
 }

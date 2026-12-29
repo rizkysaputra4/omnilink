@@ -1,6 +1,8 @@
 pub mod conpty;
 pub mod job;
+pub mod mirror;
 pub mod session;
+pub mod stats;
 
 pub use vt100;
 

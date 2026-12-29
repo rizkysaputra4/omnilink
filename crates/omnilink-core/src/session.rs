@@ -18,19 +18,26 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
 use tracing::{error, info, trace, warn};
 
+use crate::{mirror, stats};
+
 const WAITING_RECYCLE: Duration = Duration::from_secs(120);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const LIVENESS_PING_INTERVAL: Duration = Duration::from_secs(10);
 const LIVENESS_TIMEOUT: Duration = Duration::from_secs(30);
+const SNAPSHOT_CHUNK: usize = 256 * 1024;
+const CLEAR_LINES: usize = 40;
 
 pub struct TerminalSession {
     pub term_id: u32,
     pub shell: String,
     pub master: Mutex<Box<dyn MasterPty + Send>>,
     pub writer: Mutex<Box<dyn Write + Send>>,
-    pub history: Mutex<Vec<u8>>,
-    pub display_text: Mutex<String>,
     pub parser: Mutex<vt100::Parser>,
+    /// The phone chose the current size; the PC window leaves it alone until it's used.
+    pub phone_sized: AtomicBool,
+    /// The phone was last sent a full-screen program's screen, without the shell behind it.
+    replayed_alternate: AtomicBool,
+    broadcaster: SharedBroadcaster,
     child: Mutex<Box<dyn Child + Send + Sync>>,
     #[cfg(windows)]
     _job: Option<crate::job::KillOnCloseJob>,
@@ -55,7 +62,22 @@ impl TerminalSession {
         Ok(())
     }
 
+    pub fn size(&self) -> (u16, u16) {
+        let parser = self.parser.lock().unwrap();
+        let (rows, cols) = parser.screen().size();
+        (cols.get(), rows.get())
+    }
+
+    /// Resizes the shell and sends the phone the new size with a matching copy of the screen.
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+        let cols = cols.clamp(10, 500);
+        let rows = rows.clamp(3, 300);
+        // Held throughout, so the reader can't interleave output with the new size.
+        let mut parser = self.parser.lock().map_err(|_| anyhow::anyhow!("Mutex poisoned"))?;
+        let (old_rows, old_cols) = parser.screen().size();
+        if (old_cols.get(), old_rows.get()) == (cols, rows) {
+            return Ok(());
+        }
         let master = self.master.lock().map_err(|_| anyhow::anyhow!("Mutex poisoned"))?;
         master.resize(PtySize {
             rows,
@@ -63,12 +85,49 @@ impl TerminalSession {
             pixel_width: 0,
             pixel_height: 0,
         })?;
-        if let Ok(mut parser) = self.parser.lock() {
-            if let (Some(r), Some(c)) = (std::num::NonZeroU16::new(rows), std::num::NonZeroU16::new(cols)) {
-                parser.set_size(r, c);
-            }
-        }
+        mirror::resize(&mut parser, cols, rows);
+        self.send_snapshot(parser.screen());
         Ok(())
+    }
+
+    /// Sends the phone everything it needs to show this terminal from scratch.
+    pub fn replay(&self) {
+        let parser = self.parser.lock().unwrap();
+        self.send_snapshot(parser.screen());
+    }
+
+    fn send_snapshot(&self, screen: &vt100::Screen) {
+        let guard = self.broadcaster.lock().unwrap();
+        let Some(tx) = guard.as_ref() else { return };
+        let term_id = self.term_id;
+        self.replayed_alternate.store(screen.alternate_screen(), Ordering::Relaxed);
+        let (rows, cols) = screen.size();
+        let _ = tx.send(Frame::Resize { term_id, cols: cols.get(), rows: rows.get() }.encode());
+        // The relay rejects messages over 1 MiB.
+        for chunk in mirror::snapshot(screen).chunks(SNAPSHOT_CHUNK) {
+            let _ = tx.send(Frame::TerminalOutput { term_id, data: chunk.to_vec() }.encode());
+        }
+    }
+
+    /// Whether the shell has started another program that is (presumably) reading the keys.
+    fn program_running(&self) -> bool {
+        #[cfg(windows)]
+        if let Some(job) = &self._job {
+            return job.active_processes().is_ok_and(|n| n > 1);
+        }
+        false
+    }
+
+    /// Empties the line being edited. Shells clear it with Esc, but in Claude Code and
+    /// Antigravity Esc interrupts the agent, so those get "delete to end / start of line",
+    /// repeated to cover multi-line prompts.
+    pub fn clear_input(&self) -> Result<()> {
+        if self.program_running() {
+            self.write_input(&[0x0b; CLEAR_LINES])?;
+            self.write_input(&[0x15; CLEAR_LINES])
+        } else {
+            self.write_input(b"\x1b")
+        }
     }
 }
 
@@ -314,7 +373,8 @@ impl TunnelHostSession {
                 &self.killswitch,
             );
 
-            // Replay all active terminals and their history to client
+            // Replay all active terminals to the client. Anything the readers broadcast before
+            // this is superseded: each replay starts with a full reset.
             {
                 let term_map = self.terminals.lock().unwrap();
                 let mut term_ids: Vec<u32> = term_map.keys().copied().collect();
@@ -328,14 +388,7 @@ impl TunnelHostSession {
                             };
                             let _ = outbound_tx.send(spawn_frame.encode());
                         }
-                        let history_bytes = term.history.lock().unwrap().clone();
-                        if !history_bytes.is_empty() {
-                            let out_frame = Frame::TerminalOutput {
-                                term_id: id,
-                                data: history_bytes,
-                            };
-                            let _ = outbound_tx.send(out_frame.encode());
-                        }
+                        term.replay();
                     }
                 }
             }
@@ -382,6 +435,8 @@ impl TunnelHostSession {
                 }
             });
 
+            let stats_on = Arc::new(AtomicBool::new(false));
+            let mut stats_started = false;
             let mut recv_task = tokio::spawn(async move {
                 loop {
                     let msg_res = match tokio::time::timeout(LIVENESS_TIMEOUT, ws_receiver.next()).await {
@@ -429,7 +484,22 @@ impl TunnelHostSession {
                                     }
                                     Ok(Frame::Resize { term_id, cols, rows }) => {
                                         if let Some(term) = terminals_recv.lock().unwrap().get(&term_id) {
-                                            let _ = term.resize(cols, rows);
+                                            term.phone_sized.store(true, Ordering::Relaxed);
+                                            if let Err(e) = term.resize(cols, rows) {
+                                                warn!("Could not resize terminal [{}]: {:?}", term_id, e);
+                                            }
+                                        }
+                                    }
+                                    Ok(Frame::ClearInput { term_id }) => {
+                                        if let Some(term) = terminals_recv.lock().unwrap().get(&term_id) {
+                                            let _ = term.clear_input();
+                                        }
+                                    }
+                                    Ok(Frame::StatsSubscribe(on)) => {
+                                        stats_on.store(on, Ordering::Relaxed);
+                                        if on && !stats_started {
+                                            stats_started = true;
+                                            spawn_stats_sender(stats_on.clone(), outbound_tx_for_ping.clone());
                                         }
                                     }
                                     Ok(Frame::Ping(ts)) => {
@@ -475,6 +545,9 @@ impl TunnelHostSession {
 
             // Unbind outbound broadcaster when client disconnects, but keep persistent terminals alive!
             *self.broadcaster.lock().unwrap() = None;
+            for term in self.terminals.lock().unwrap().values() {
+                term.phone_sized.store(false, Ordering::Relaxed);
+            }
             info!("Mobile client disconnected. Persistent terminals kept running for instant resumption.");
 
             if self.killswitch.load(Ordering::Relaxed) {
@@ -555,17 +628,15 @@ pub fn spawn_terminal_with_command(
     let mut reader = pair.master.try_clone_reader()?;
     let writer = pair.master.take_writer()?;
 
-    let r_nz = std::num::NonZeroU16::new(rows).unwrap();
-    let c_nz = std::num::NonZeroU16::new(cols).unwrap();
-
     let session = Arc::new(TerminalSession {
         term_id,
         shell: shell.clone(),
         master: Mutex::new(pair.master),
         writer: Mutex::new(writer),
-        history: Mutex::new(Vec::new()),
-        display_text: Mutex::new(String::new()),
-        parser: Mutex::new(vt100::Parser::new(r_nz, c_nz, 1000)),
+        parser: Mutex::new(mirror::new_parser(cols, rows)),
+        phone_sized: AtomicBool::new(false),
+        replayed_alternate: AtomicBool::new(false),
+        broadcaster: broadcaster.clone(),
         child: Mutex::new(child),
         #[cfg(windows)]
         _job: job,
@@ -587,24 +658,26 @@ pub fn spawn_terminal_with_command(
                 Ok(n) if n > 0 => {
                     let Some(session_reader) = session_weak.upgrade() else { break };
                     let chunk = &buf[..n];
-                    {
-                        let mut h = session_reader.history.lock().unwrap();
-                        append_history(&mut h, chunk);
-                    }
                     let cursor = {
+                        // Broadcast while holding the parser, so replays and resizes sit at
+                        // the right place in the stream.
                         let mut p = session_reader.parser.lock().unwrap();
                         p.process(chunk);
-                        let mut d = session_reader.display_text.lock().unwrap();
-                        *d = p.screen().contents();
-                        p.screen().cursor_position()
+                        if let Some(tx) = broadcaster_clone.lock().unwrap().as_ref() {
+                            let frame = Frame::TerminalOutput {
+                                term_id,
+                                data: chunk.to_vec(),
+                            };
+                            let _ = tx.send(frame.encode());
+                        }
+                        let screen = p.screen();
+                        if !screen.alternate_screen()
+                            && session_reader.replayed_alternate.load(Ordering::Relaxed)
+                        {
+                            session_reader.send_snapshot(screen);
+                        }
+                        screen.cursor_position()
                     };
-                    if let Some(tx) = broadcaster_clone.lock().unwrap().as_ref() {
-                        let frame = Frame::TerminalOutput {
-                            term_id,
-                            data: chunk.to_vec(),
-                        };
-                        let _ = tx.send(frame.encode());
-                    }
 
                     // Auto-respond to terminal queries from PTY processes (e.g. PowerShell PSReadLine
                     // cursor probe \x1b[6n) with the real cursor position (1-based) from our parser.
@@ -686,13 +759,23 @@ fn record_device_seen(client_id: &str) {
     }
 }
 
-fn append_history(history: &mut Vec<u8>, chunk: &[u8]) {
-    const MAX_HISTORY: usize = 512 * 1024;
-    history.extend_from_slice(chunk);
-    if history.len() > MAX_HISTORY {
-        let excess = history.len() - MAX_HISTORY;
-        history.drain(0..excess);
-    }
+/// Samples system usage while the phone is watching. Ends with the session, when the
+/// outbound channel closes.
+fn spawn_stats_sender(enabled: Arc<AtomicBool>, tx: mpsc::UnboundedSender<Vec<u8>>) {
+    std::thread::spawn(move || {
+        let mut sampler = stats::Sampler::default();
+        while !tx.is_closed() {
+            std::thread::sleep(Duration::from_millis(250));
+            let due = sampler.last_sample.is_none_or(|t| t.elapsed() >= stats::SAMPLE_INTERVAL);
+            if !due || !enabled.load(Ordering::Relaxed) {
+                continue;
+            }
+            let Ok(json) = serde_json::to_string(&sampler.sample()) else { continue };
+            if tx.send(Frame::SystemStats(json).encode()).is_err() {
+                break;
+            }
+        }
+    });
 }
 
 fn chrono_now_string() -> String {

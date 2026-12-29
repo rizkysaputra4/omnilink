@@ -41,4 +41,4 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: gradle/actions/setup-gradle@v4
-      - run: chmod +x gradlew && ./gradlew :app:assembleDebug --console=plain
+      - run: chmod +x gradlew && ./gradlew :app:testDebugUnitTest :app:assembleDebug --console=plain

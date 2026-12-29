@@ -50,6 +50,25 @@ impl KillOnCloseJob {
             Ok(job)
         }
     }
+
+    /// Number of live processes in the tree, the shell included.
+    pub fn active_processes(&self) -> anyhow::Result<u32> {
+        use windows::Win32::System::JobObjects::{
+            JobObjectBasicAccountingInformation, QueryInformationJobObject,
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        };
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        unsafe {
+            QueryInformationJobObject(
+                self.0,
+                JobObjectBasicAccountingInformation,
+                &mut info as *mut _ as *mut std::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                None,
+            )?;
+        }
+        Ok(info.ActiveProcesses)
+    }
 }
 
 #[cfg(windows)]
